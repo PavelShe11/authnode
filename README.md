@@ -1,6 +1,6 @@
 # Authnode
 
-**Основа для собственного сервиса аутентификации на Go.** Если вашему приложению нужен вход без пароля, сделайте форк, подключите свой сервис аккаунтов и настройте отправку писем. В Authnode уже есть регистрация, вход по одноразовому коду из письма и обновление пары JWT.
+**Основа для собственного сервиса аутентификации на Go.** Если вашему приложению нужен вход без пароля, сделайте форк, подключите свой сервис пользователей по gRPC и настройте отправку писем. В Authnode уже есть регистрация, вход по одноразовому коду из письма и обновление пары JWT.
 
 Например, для интернет-магазина и учебной платформы нужны разные профили пользователей. Магазин может запросить имя покупателя, а платформа — ещё и учебную группу. Какие поля принимать, как их проверять и что включать в токен, решает ваш сервис аккаунтов. Логику отправки и проверки кодов можно оставить общей.
 
@@ -25,69 +25,35 @@
 
 ## Архитектура C4
 
+Каждую схему можно редактировать. Откройте нужный [SVG-файл](docs/architecture/) в [draw.io](https://app.diagrams.net/). Исходник встроен в изображение.
+
 ### 1. Контекст системы
 
 Вариант интеграции с вашим продуктом. Пользователь получает код в почте и вводит его в приложении. После входа приложение передаёт access-токен вашему API, где вы определяете права доступа.
 
-```mermaid
-flowchart TB
-    user(["Пользователь"])
-    app["Ваше приложение<br/>Веб или мобильный клиент"]
-    auth["Authnode<br/>Регистрация, вход и сессии"]
-    api["API вашего продукта<br/>Проверка прав доступа"]
-    mail["Почтовый сервис"]
-    accounts["Ваша система аккаунтов<br/>Профили пользователей"]
-    user -->|Вводит email и код| app
-    app <-->|Запросы входа и JWT| auth
-    app -->|Запрос с access-токеном| api
-    auth -->|Запрашивает отправку кода| mail
-    mail -->|Письмо с кодом| user
-    auth -->|Проверяет и создаёт аккаунты| accounts
-```
+![Контекст Authnode в вашем продукте](docs/architecture/01-context.svg)
 
-### 2. Контейнеры локального примера
+### 2. Контейнеры Authnode
 
-В [Docker Compose](sample/docker-compose.yml) роль вашей системы аккаунтов выполняет `userMicro`. У каждого сервиса своя база. Клиент обращается только к HTTP API через Traefik.
+Внутри пунктирной рамки показаны три контейнера. Traefik направляет запросы приложения в `authMicro`, а тот хранит сессии в PostgreSQL. Почтовый сервис доставляет код пользователю.
 
-```mermaid
-flowchart TB
-    client["Клиент"] -->|"HTTP · /auth/v1/*"| gateway["Traefik · :80"]
-    subgraph core["Аутентификация"]
-        auth["authMicro · Go / Echo"]
-        sessions[("PostgreSQL 16 + pg_cron<br/>Сессии и сроки действия")]
-        auth -->|SQL| sessions
-    end
-    subgraph sample["Пример сервиса аккаунтов"]
-        users["userMicro · Go / gRPC"]
-        profiles[("PostgreSQL 16<br/>Профили")]
-        users -->|SQL| profiles
-    end
-    gateway -->|HTTP| auth
-    auth -->|"AccountService · gRPC :9092"| users
-    auth -->|SMTP| smtp["Внешний почтовый сервер"]
-```
+**Точка интеграции — gRPC-контракт [AccountService](authMicro/grpcApi/proto/account_service.proto).** Authnode вызывает его методы для проверки данных, создания и поиска аккаунтов и получения полей для JWT. Язык, хранилище и внутреннюю архитектуру своего сервиса выбираете вы.
+
+![Authnode вызывает AccountService по gRPC в вашем сервисе пользователей](docs/architecture/02-containers.svg)
+
+В [локальном стенде](sample/docker-compose.yml) ваш сервис заменяет [sample/userMicro](sample/userMicro/) — заглушка с примером реализации контракта. Когда подключите свой сервис, заглушку и её базу можно убрать.
 
 ### 3. Компоненты authMicro
 
-[Точка входа](authMicro/cmd/app/main.go) связывает обработчики, бизнес-логику и адаптеры. При подтверждении входа [AuthenticateUser](authMicro/internal/usecase/authenticate_user.go) объединяет проверку кода и выпуск токенов в транзакцию.
+Пунктирная рамка показывает границу `authMicro`. Внутри неё — HTTP API, сервисы регистрации, входа и обновления токенов, репозитории сессий и адаптеры. [Точка входа](authMicro/cmd/app/main.go) связывает эти компоненты при запуске.
 
-```mermaid
-flowchart TB
-    http["HTTP-обработчики · Echo"]
-    http -->|Регистрация| reg["RegistrationService"]
-    http -->|Запрос кода| login["LoginService"]
-    http -->|Подтверждение входа| uc["AuthenticateUser"]
-    http -->|Обновление пары| tokens["TokenService"]
-    uc -->|1. Проверяет код| login
-    uc -->|2. Выпускает JWT| tokens
-    reg & login --> mail["EmailSender<br/>SMTP-адаптер"]
-    reg & login & tokens --> accounts["AccountProvider<br/>gRPC-адаптер"]
-    reg & login & tokens --> db["Репозитории сессий<br/>PostgreSQL"]
-```
+![Компоненты authMicro и их связи с базой сессий, почтовым сервисом и сервисом пользователей](docs/architecture/03-components.svg)
+
+При подтверждении входа [AuthenticateUser](authMicro/internal/usecase/authenticate_user.go) объединяет два шага в транзакцию. Сначала `LoginService` проверяет код и сверяет ID аккаунта. Затем `TokenService` запрашивает через `AccountProvider` данные для JWT, выпускает пару токенов и сохраняет сессию.
 
 ## Адаптация форка
 
-1. **Подключите аккаунты.** Реализуйте [AccountService](authMicro/grpcApi/proto/account_service.proto) в своём сервисе и замените адрес `AccountServiceGrpcAddr` в Compose. Если у вас уже есть другой API, реализуйте [AccountProvider](authMicro/internal/port/account_provider.go) и подключите его вместо [gRPC-адаптера](authMicro/internal/infrastructure/outbound/grpc/).
+1. **Подключите свой сервис пользователей.** Реализуйте четыре метода [AccountService](authMicro/grpcApi/proto/account_service.proto) по [примеру gRPC-сервера](sample/userMicro/internal/infrastructure/inbound/grpc/). В [Compose](sample/docker-compose.yml) укажите адрес своего gRPC-сервера в `AccountServiceGrpcAddr` вместо `dns:///user-service:9092`.
 2. **Определите поля профиля.** Authnode использует `email` для поиска сессии и `code` для подтверждения. Остальные поля регистрации задаёт ваш сервис. В [примере](sample/userMicro/internal/entity/account.go) обязательны `firstName` и `lastName`.
 3. **Выберите данные для JWT.** Метод `GetAccessTokenPayload` возвращает поля access-токена. Включайте только то, что нужно потребителям токена.
 4. **Настройте письма.** Для SMTP укажите параметры подключения и проверьте [локализации](authMicro/locales/). Для другого способа отправки реализуйте [EmailSender](authMicro/internal/port/email_sender.go).
@@ -188,7 +154,7 @@ curl -i "$base/login/confirmEmail" -H 'Content-Type: application/json' \
 | [authMicro](authMicro/) | HTTP API, [сценарии](authMicro/internal/service/), [интерфейсы](authMicro/internal/port/) и [миграции](authMicro/db/migrations/) |
 | [authMicro/grpcApi](authMicro/grpcApi/) | Контракты Protobuf и сгенерированный Go-код |
 | [common](common/) | Общие ошибки, валидация, логирование и переводы |
-| [sample/userMicro](sample/userMicro/) | Пример реализации AccountService со своей базой |
+| [sample/userMicro](sample/userMicro/) | Заглушка для локального запуска и пример реализации AccountService |
 
 Команды из корня репозитория используют [Makefile](authMicro/Makefile). Для интеграционных и сквозных тестов нужен Docker.
 
